@@ -1,0 +1,879 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lírios pontilhistas</title>
+<style>
+  :root { color-scheme: dark; --fg: #e3d3dc; --dim: #94838d; --line: #2e2530; --btn: #181319; --accent: #ff7fb6; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: var(--fg);
+    font: 14px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; height: 100dvh; }
+  #stage { display: grid; place-items: center; min-width: 0; min-height: 0; overflow: hidden; }
+  canvas { display: block; background: #000; cursor: pointer; touch-action: manipulation; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
+  button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 38px; min-height: 38px;
+    padding: 0 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--btn); color: inherit;
+    font: inherit; cursor: pointer; }
+  button:hover { border-color: #6b4560; }
+  button svg { width: 16px; height: 16px; fill: currentColor; }
+  [hidden] { display: none !important; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #seek { flex: 1 1 180px; min-width: 120px; accent-color: var(--accent); }
+  #time { min-width: 5.5ch; color: var(--dim); font-variant-numeric: tabular-nums; text-align: right; }
+  label { display: inline-flex; align-items: center; gap: 6px; color: var(--dim); cursor: pointer; user-select: none; }
+  label input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+</style>
+</head>
+<body>
+<main id="stage"><canvas id="cv" aria-label="Animação de lírios em pontilhismo: brotam em cinza, ganham cor aos poucos, florescem e murcham"></canvas></main>
+
+<div class="bar">
+  <button id="play" type="button" title="Pausar / continuar (espaço)" aria-label="Pausar">
+    <svg id="icoPause" viewBox="0 0 16 16"><rect x="3" y="2" width="3.6" height="12" rx="1"/><rect x="9.4" y="2" width="3.6" height="12" rx="1"/></svg>
+    <svg id="icoPlay" viewBox="0 0 16 16" hidden><path d="M4 2.2v11.6a.8.8 0 0 0 1.2.7l9-5.8a.8.8 0 0 0 0-1.4l-9-5.8A.8.8 0 0 0 4 2.2z"/></svg>
+  </button>
+  <button id="restart" type="button" title="Recomeçar (R)" aria-label="Recomeçar">
+    <svg viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 0 5.9 7h-1.7A4.4 4.4 0 1 1 8 3.6c1.1 0 2.1.4 2.9 1.1L9 6.6h5.2V1.4l-1.9 1.9A6 6 0 0 0 8 2z"/></svg>
+  </button>
+  <input id="seek" type="range" min="0" max="48" step="0.01" value="0" aria-label="Linha do tempo">
+  <output id="time" for="seek">0,0 s</output>
+  <label title="Repetir o ciclo (L)"><input id="loop" type="checkbox"> repetir</label>
+  <button id="save" type="button" title="Salvar o quadro atual como PNG (S)">salvar quadro</button>
+</div>
+
+<script>
+"use strict";
+
+/* ===================== Configuração ===================== */
+const SEED = 5;
+const TIME_SCALE = 1.0;     // segundos reais por segundo da linha do tempo
+const LOOP_DEFAULT = true;  // dá para alternar no botão "repetir"
+const LOOP_PAUSE = 4;       // segundos parado no final antes de recomeçar
+
+/* ===================== Linha do tempo =====================
+   [t, caule, tamanho, floração, murcha, folhas, brilho, cor]
+   "cor" é a frente de colorização: tudo nasce em tons de cinza e cada ponto
+   ganha cor quando a frente passa por ele (terra → caule → folhas → flores). */
+const KEYS = [
+  [0.0, 0.00, 0.00, 0.00, 0.0, 0.00, 0.00, 0.00],
+  [5.0, 0.42, 0.22, 0.00, 0.0, 0.25, 0.00, 0.14],
+  [10.0, 0.62, 0.42, 0.08, 0.0, 0.50, 0.00, 0.38],
+  [16.0, 0.82, 0.70, 0.45, 0.0, 0.78, 0.30, 0.60],
+  [24.0, 1.00, 1.00, 1.00, 0.0, 1.00, 0.85, 0.84],
+  [31.0, 1.00, 1.00, 1.00, 0.0, 1.00, 1.00, 1.00],
+  [36.0, 1.00, 1.00, 1.00, 0.0, 1.00, 1.00, 1.00],
+  [44.0, 0.98, 0.85, 0.75, 1.0, 0.92, 0.00, 1.00],
+  [48.0, 0.98, 0.85, 0.75, 1.0, 0.90, 0.00, 1.00],
+];
+const T_END = KEYS[KEYS.length - 1][0];
+const NCH = KEYS[0].length - 1;
+
+/* ===================== Paletas (troque aqui para mudar a cor dos lírios) ===================== */
+const SOIL_PAL = [[34, 25, 20], [50, 36, 28], [68, 50, 37], [88, 65, 47], [108, 82, 60], [64, 58, 52]];
+const PEBBLE_PAL = [[58, 52, 48], [84, 74, 64], [104, 90, 76], [46, 38, 32]];
+
+const STEM_PAL = [[34, 88, 42], [52, 118, 52], [78, 150, 62], [108, 175, 80]];
+const STEM_SPOT = [[110, 50, 90], [140, 70, 110]];
+const STEM_WILT = [[150, 128, 70], [120, 98, 56], [150, 120, 80]];
+const LEAF_PAL = [[28, 86, 44], [46, 118, 54], [72, 150, 62], [110, 178, 82]];
+const LEAF_WILT = [[168, 150, 64], [132, 106, 52], [104, 78, 50]];
+const RIB_PAL = [[150, 205, 115], [190, 225, 150]];
+
+// face interna da tépala: do centro (rosa profundo) à borda (branco-rosado)
+const FACE_PAL = [[188, 26, 104], [222, 50, 132], [240, 98, 164], [250, 160, 198], [255, 218, 234], [255, 244, 250]];
+const THROAT_PAL = [[112, 158, 40], [164, 194, 58], [218, 214, 88], [242, 200, 70]];
+const RIBF_PAL = [[255, 226, 240], [255, 196, 222]];
+const SPOT_PAL = [[110, 12, 58], [140, 20, 70], [84, 8, 48]];
+const HI_PAL = [[255, 236, 246], [255, 255, 255]];
+// face externa (botão fechado): verde na base, rosa na ponta
+const BUD_PAL = [[90, 148, 58], [132, 176, 76], [190, 182, 112], [232, 150, 150], [232, 104, 152]];
+const WILT_PAL = [[188, 122, 128], [160, 96, 106], [132, 84, 72], [150, 120, 88], [112, 84, 62]];
+
+const FIL_PAL = [[236, 240, 206], [218, 232, 174], [192, 216, 142]];
+const STYLE_PAL = [[226, 240, 200], [204, 226, 160]];
+const ANT_PAL = [[104, 38, 16], [158, 60, 22], [206, 96, 30], [238, 142, 40]];
+const POLLEN_PAL = [[255, 196, 64], [255, 222, 110]];
+const STIGMA_PAL = [[206, 226, 128], [238, 242, 170], [188, 214, 108]];
+const STAMEN_WILT = [[150, 112, 72], [122, 88, 60]];
+
+/* ===================== Flores no talo =====================
+   s: posição no caule · side: lado do pedúnculo · ped: comprimento (×H) · ang: elevação do pedúnculo
+   phi: inclinação da flor · f: tamanho · g: quando o caule já passou o ponto em que ela nasce
+   lo/hi: janela da floração · bmax: abertura máxima · th: limiar de cor · zo: profundidade */
+const FLOWERS = [
+  { s: 0.56, side: -1, ped: 0.13, ang: 0.50, phi: -0.55, f: 1.00, g: 0.30, lo: 0.00, hi: 0.50, bmax: 1.00, th: 0.56, zo: 1.0 },
+  { s: 0.68, side: +1, ped: 0.12, ang: 0.55, phi: 0.50, f: 0.94, g: 0.26, lo: 0.12, hi: 0.62, bmax: 1.00, th: 0.62, zo: -1.0 },
+  { s: 0.80, side: -1, ped: 0.10, ang: 0.70, phi: -0.40, f: 0.86, g: 0.22, lo: 0.26, hi: 0.78, bmax: 1.00, th: 0.69, zo: 0.5 },
+  { s: 0.88, side: +1, ped: 0.09, ang: 0.60, phi: 0.30, f: 0.74, g: 0.16, lo: 0.40, hi: 1.00, bmax: 0.60, th: 0.76, zo: -0.5 },
+  { s: 1.00, side: +1, ped: 0.00, ang: 0.00, phi: 0.04, f: 0.56, g: 0.00, lo: 0.55, hi: 1.00, bmax: 0.10, th: 0.84, zo: 0.0 },
+];
+const NF = FLOWERS.length;
+
+// tépalas: externas (sépalas) e internas (pétalas, mais largas e onduladas)
+const A_OUT = 0.42, K_OUT = 1.75, W_OUT = 0.150;
+const A_IN = 0.34, K_IN = 1.55, W_IN = 0.215;
+
+// folhas lanceoladas ao longo do talo: [posição no caule, lado, tamanho, ângulo, curvatura]
+const NL = 10;
+const LEAF_DEFS = [];
+for (let i = 0; i < NL; i++) {
+  const p = 0.05 + 0.077 * i;
+  LEAF_DEFS.push([p, i % 2 ? -1 : +1, 1.05 - 0.95 * p, 0.40 + 0.85 * p, -0.95 + 0.70 * p]);
+}
+
+const RAD3 = [1.0, 1.5, 2.0];
+const TWO_PI = Math.PI * 2;
+
+/* ===================== Pincelada: disco de até 3 px, ordenado por distância ===================== */
+const OFFS = [];
+for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) if (dx * dx + dy * dy <= 9) OFFS.push([dx, dy]);
+OFFS.sort((p, q) => (p[0] * p[0] + p[1] * p[1]) - (q[0] * q[0] + q[1] * q[1]) || p[0] - q[0] || p[1] - q[1]);
+const OX = Int8Array.from(OFFS, p => p[0]);
+const OY = Int8Array.from(OFFS, p => p[1]);
+const D2 = Int8Array.from(OFFS, p => p[0] * p[0] + p[1] * p[1]);
+
+/* ===================== Utilidades ===================== */
+const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+function smoothstep(x, a, b) { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+function sinc(x) { return Math.abs(x) < 1e-6 ? 1 : Math.sin(x) / x; }
+function profile(u) { return Math.pow(Math.max(0, Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), 0.75))), 0.85); }
+function pack(r, g, b) {
+  r = r < 0 ? 0 : r > 255 ? 255 : r | 0;
+  g = g < 0 ? 0 : g > 255 ? 255 : g | 0;
+  b = b < 0 ? 0 : b > 255 ? 255 : b | 0;
+  return 0xFF000000 | (b << 16) | (g << 8) | r; // RGBA little-endian
+}
+function lum(r, g, b) { return 0.299 * r + 0.587 * g + 0.114 * b; }
+function grayPack(r, g, b) { const y = lum(r, g, b); return pack(y * 0.93, y * 0.96, y * 1.05); }
+function mixPack(a, b, m) {
+  const ar = a & 255, ag = (a >> 8) & 255, ab = (a >> 16) & 255;
+  const br = b & 255, bg = (b >> 8) & 255, bb = (b >> 16) & 255;
+  return pack(ar + (br - ar) * m, ag + (bg - ag) * m, ab + (bb - ab) * m);
+}
+
+// frente de colorização: 0 = cinza, 1 = colorido; th é o limiar do ponto (0..~1)
+function ramp(c, th) { const x = (c * 1.15 - th) * 10; return x < 0 ? 0 : x > 1 ? 1 : x; }
+// mistura cinza ↔ cor; resultado em CR, CG, CB
+let CR = 0, CG = 0, CB = 0;
+function tone(r, g, b, m) {
+  const y = lum(r, g, b), gr = y * 0.93, gg = y * 0.96, gb = y * 1.05;
+  CR = gr + (r - gr) * m; CG = gg + (g - gg) * m; CB = gb + (b - gb) * m;
+}
+
+function mulberry32(a) {
+  return function () {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+class RNG {
+  constructor(seed) { this.next = mulberry32(seed * 1013904223 + 12345); for (let i = 0; i < 8; i++) this.next(); }
+  random() { return this.next(); }
+  uniform(a, b) { return a + (b - a) * this.next(); }
+  normal(m, s) {
+    let u = 0; while (u === 0) u = this.next();
+    return m + s * Math.sqrt(-2 * Math.log(u)) * Math.cos(TWO_PI * this.next());
+  }
+  choice(vals, p) {
+    if (!p) return vals[Math.floor(this.next() * vals.length)];
+    const r = this.next(); let c = 0;
+    for (let i = 0; i < vals.length; i++) { c += p[i]; if (r < c) return vals[i]; }
+    return vals[vals.length - 1];
+  }
+}
+
+// escolhe uma cor da paleta em função de g∈[0,1] (+ ruído) e escreve RGB em out[o..o+2]
+function pickInto(rng, pal, g, spread, jitter, out, o) {
+  const x = clamp(g, 0, 1) * (pal.length - 1) + rng.normal(0, spread);
+  let idx = Math.round(x);
+  idx = idx < 0 ? 0 : idx > pal.length - 1 ? pal.length - 1 : idx;
+  const j = 1 + rng.normal(0, jitter);
+  const c = pal[idx];
+  out[o] = c[0] * j; out[o + 1] = c[1] * j; out[o + 2] = c[2] * j;
+}
+// amostra u com densidade ∝ profile(u) (rejeição)
+function areaU(rng) {
+  for (;;) { const u = rng.random(); if (rng.random() < profile(u)) return u; }
+}
+function sampleV(rng, rim) {
+  let v = rng.uniform(-1, 1);
+  if (rng.random() < rim) v = Math.sign(v) * rng.uniform(0.88, 1.0);
+  return v;
+}
+// embaralha todos os arrays do objeto com a mesma permutação (stride = comprimento / n)
+function permute(obj, n, rng) {
+  const p = new Uint32Array(n);
+  for (let i = 0; i < n; i++) p[i] = i;
+  for (let i = n - 1; i > 0; i--) { const j = Math.floor(rng.random() * (i + 1)); const t = p[i]; p[i] = p[j]; p[j] = t; }
+  const out = { n };
+  for (const k in obj) {
+    const a = obj[k], s = a.length / n, b = new a.constructor(a.length);
+    if (s === 1) for (let i = 0; i < n; i++) b[i] = a[p[i]];
+    else for (let i = 0; i < n; i++) for (let c = 0; c < s; c++) b[i * s + c] = a[p[i] * s + c];
+    out[k] = b;
+  }
+  return out;
+}
+
+function splat(buf, W, H, x, y, col, rad, nmax) {
+  const xi = Math.round(x), yi = Math.round(y), r2 = rad * rad + 0.01;
+  for (let k = 0; k < nmax; k++) {
+    if (D2[k] > r2) break;
+    const xx = xi + OX[k], yy = yi + OY[k];
+    if (xx >= 0 && xx < W && yy >= 0 && yy < H) buf[yy * W + xx] = col;
+  }
+}
+
+// interpolação Catmull-Rom entre as chaves
+const _state = new Float64Array(NCH);
+function state(t) {
+  t = Math.min(Math.max(t, 0), T_END);
+  let i = 0;
+  while (i < KEYS.length && KEYS[i][0] <= t) i++;
+  i = Math.min(Math.max(i - 1, 0), KEYS.length - 2);
+  const u = (t - KEYS[i][0]) / (KEYS[i + 1][0] - KEYS[i][0]);
+  const A = KEYS[Math.max(i - 1, 0)], B = KEYS[i], C = KEYS[i + 1], D = KEYS[Math.min(i + 2, KEYS.length - 1)];
+  for (let c = 1; c <= NCH; c++) {
+    const p0 = A[c], p1 = B[c], p2 = C[c], p3 = D[c];
+    const v = 0.5 * (2 * p1 + (p2 - p0) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u + (3 * p1 - p0 - 3 * p2 + p3) * u * u * u);
+    _state[c - 1] = clamp(v, 0, 1);
+  }
+  return _state;
+}
+
+// bézier cúbica do caule: posição em BX/BY, tangente em BDX/BDY
+let BX = 0, BY = 0, BDX = 0, BDY = 0;
+function bez(P, s) {
+  const q = 1 - s, a = q * q * q, b = 3 * q * q * s, c = 3 * q * s * s, d = s * s * s;
+  BX = a * P[0] + b * P[2] + c * P[4] + d * P[6];
+  BY = a * P[1] + b * P[3] + c * P[5] + d * P[7];
+  const e = 3 * q * q, f = 6 * q * s, g = 3 * s * s;
+  BDX = e * (P[2] - P[0]) + f * (P[4] - P[2]) + g * (P[6] - P[4]);
+  BDY = e * (P[3] - P[1]) + f * (P[5] - P[3]) + g * (P[7] - P[5]);
+}
+
+/* ===================== A planta ===================== */
+const CAP = 48000;       // máximo de pontos por quadro
+const ZMIN = -4200;      // faixa de profundidade da ordenação
+const NB = 16800;        // baldes (2 por unidade de z)
+
+class Plant {
+  constructor(W, H, seed) {
+    this.W = W; this.H = H;
+    this.rng = new RNG(seed);
+    this.cx = W / 2;
+    this.y0 = H * 0.80;
+    this.Ls = H * 0.62;      // altura do talo
+    this.Lf = H * 0.125;     // comprimento da tépala da flor maior
+    this.P = new Float64Array(8);
+    this.n = 0;
+    this.bx = new Float32Array(CAP); this.by = new Float32Array(CAP);
+    this.bc = new Uint32Array(CAP);  this.br = new Float32Array(CAP); this.bz = new Float32Array(CAP);
+    this.keys = new Int32Array(CAP); this.order = new Int32Array(CAP); this.cnt = new Int32Array(NB + 1);
+    this.fs = FLOWERS.map(() => ({ show: false, bx: 0, by: 0, cx: 0, cy: 0, ls: 0, gi: 0, mF: 0, wf: 0 }));
+    this.lf = new Float64Array(NL);
+    this.buildSoil();
+    this.buildStem();
+    this.buildLeaves();
+    this.fl = FLOWERS.map((F, i) => this.buildFlower(i));
+    this.buildFall();
+  }
+
+  surface(x) {
+    const H = this.H;
+    return this.y0 - 0.022 * H * Math.exp(-Math.pow((x - this.cx) / (0.2 * this.W), 2))
+      - 0.003 * H * Math.sin(x * 0.045) - 0.002 * H * Math.sin(x * 0.13 + 1.3);
+  }
+
+  buildSoil() {
+    const { W, H, rng } = this;
+    const cap = 26000 + 170;
+    const S = { n: 0, x: new Float32Array(cap), y: new Float32Array(cap), pc: new Uint32Array(cap), pg: new Uint32Array(cap),
+      rad: new Float32Array(cap), th: new Float32Array(cap) };
+    const put = (x, y, r, g, b, rad, th) => {
+      const i = S.n++;
+      S.x[i] = x; S.y[i] = y; S.pc[i] = pack(r, g, b); S.pg[i] = grayPack(r, g, b); S.rad[i] = rad; S.th[i] = th;
+    };
+    const tmp = new Float32Array(3);
+    const P3 = [0.4, 0.4, 0.2];
+    for (let i = 0; i < 26000; i++) {
+      const x = rng.uniform(0, W);
+      const d = Math.pow(rng.random(), 1.5) * 0.14 * H;
+      const y = this.surface(x) + d;
+      const depth = d / (0.14 * H);
+      const edge = Math.pow(clamp(Math.min(x, W - x) / (0.2 * W), 0, 1), 0.8);
+      const clump = 0.5 + 0.5 * Math.sin(x * 0.07 + y * 0.05) * Math.sin(y * 0.11 - x * 0.03);
+      const bright = Math.pow(1 - depth, 0.8) * edge * (0.55 + 0.35 * clump + 0.35 * rng.random());
+      pickInto(rng, SOIL_PAL, rng.random(), 1.0, 0.07, tmp, 0);
+      // a cor se espalha a partir do pé do talo
+      const th = Math.abs(x - this.cx) / (0.5 * W) * 0.30 + depth * 0.12 + rng.random() * 0.06;
+      put(x, y, tmp[0] * bright, tmp[1] * bright, tmp[2] * bright, rng.choice(RAD3, P3), th);
+    }
+    for (let i = 0; i < 170; i++) { // pedrinhas
+      const px = rng.uniform(0.05 * W, 0.95 * W);
+      const py = this.surface(px) + Math.pow(rng.random(), 1.3) * 0.1 * H;
+      pickInto(rng, PEBBLE_PAL, rng.random(), 0.7, 0.07, tmp, 0);
+      const e = Math.pow(clamp(Math.min(px, W - px) / (0.2 * W), 0, 1), 0.8);
+      const th = Math.abs(px - this.cx) / (0.5 * W) * 0.30 + 0.06 + rng.random() * 0.06;
+      put(px, py, tmp[0] * e, tmp[1] * e, tmp[2] * e, rng.choice([2.0, 3.0], [0.6, 0.4]), th);
+    }
+    this.soil = S;
+    // torrões de terra que se soltam quando o broto sobe
+    const m = 520;
+    this.cr = { n: m, x: new Float32Array(m), y: new Float32Array(m), amp: new Float32Array(m), delay: new Float32Array(m),
+      pc: new Uint32Array(m), pg: new Uint32Array(m), rad: new Float32Array(m), th: new Float32Array(m) };
+    for (let i = 0; i < m; i++) {
+      const cx = this.cx + rng.normal(0, 0.03 * H);
+      this.cr.x[i] = cx;
+      this.cr.y[i] = this.surface(cx) - rng.random() * 0.006 * H;
+      this.cr.amp[i] = H * 0.05 * Math.pow(rng.random(), 2.2);
+      this.cr.delay[i] = rng.uniform(0, 2.5);
+      pickInto(rng, SOIL_PAL, rng.uniform(0.3, 1), 0.8, 0.07, tmp, 0);
+      this.cr.pc[i] = pack(tmp[0] * 0.8, tmp[1] * 0.8, tmp[2] * 0.8);
+      this.cr.pg[i] = grayPack(tmp[0] * 0.8, tmp[1] * 0.8, tmp[2] * 0.8);
+      this.cr.rad[i] = rng.choice(RAD3, P3);
+      this.cr.th[i] = 0.02 + rng.random() * 0.05;
+    }
+  }
+
+  buildStem() {
+    const { rng } = this, n = 3600;
+    const s = new Float32Array(n), lat = new Float32Array(n), live = new Float32Array(n * 3), wilt = new Float32Array(n * 3);
+    const rn = new Float32Array(n), rad = new Float32Array(n), th = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      s[i] = rng.random();
+      let l = rng.uniform(-1, 1);
+      if (rng.random() < 0.18) l = Math.sign(l) * rng.uniform(0.85, 1.0);
+      lat[i] = l;
+      pickInto(rng, STEM_PAL, s[i] * 0.7 + rng.random() * 0.3, 0.55, 0.07, live, i * 3);
+      if (rng.random() < 0.06) pickInto(rng, STEM_SPOT, rng.random(), 0.5, 0.07, live, i * 3);
+      pickInto(rng, STEM_WILT, rng.random(), 0.8, 0.07, wilt, i * 3);
+      rn[i] = rng.random();
+      rad[i] = rng.choice(RAD3, [0.35, 0.45, 0.2]);
+      th[i] = 0.04 + 0.34 * s[i] + 0.10 * rng.random();
+    }
+    this.stem = permute({ s, lat, live, wilt, rn, rad, th }, n, rng);
+  }
+
+  buildLeaves() {
+    const { rng } = this, d = 520, n = d * LEAF_DEFS.length;
+    const lid = new Uint8Array(n), u = new Float32Array(n), v = new Float32Array(n), live = new Float32Array(n * 3);
+    const wilt = new Float32Array(n * 3), rn = new Float32Array(n), rad = new Float32Array(n), th = new Float32Array(n);
+    let q = 0;
+    for (let j = 0; j < LEAF_DEFS.length; j++) {
+      const p = LEAF_DEFS[j][0];
+      for (let k = 0; k < d; k++, q++) {
+        lid[q] = j;
+        u[q] = areaU(rng);
+        v[q] = sampleV(rng, 0.10);
+        pickInto(rng, LEAF_PAL, u[q] * 0.8 + rng.normal(0, 0.12), 0.55, 0.07, live, q * 3);
+        if (rng.random() < 0.12) { // nervura central
+          v[q] = rng.normal(0, 0.03);
+          pickInto(rng, RIB_PAL, rng.random(), 0.55, 0.07, live, q * 3);
+        }
+        pickInto(rng, LEAF_WILT, rng.random(), 0.8, 0.07, wilt, q * 3);
+        rn[q] = rng.random();
+        rad[q] = rng.choice([1.0, 1.5, 2.0], [0.45, 0.45, 0.10]);
+        th[q] = 0.20 + 0.34 * p + 0.08 * u[q] + 0.10 * rng.random();
+      }
+    }
+    this.leaf = permute({ lid, u, v, live, wilt, rn, rad, th }, n, rng);
+  }
+
+  // uma flor: 6 tépalas (3 externas + 3 internas), 6 estames com anteras, pistilo, pedúnculo, halo e faíscas
+  buildFlower(fi) {
+    const { rng } = this, F = FLOWERS[fi];
+    const DOTS = [780, 840];
+    let N = 0;
+    for (let j = 0; j < 6; j++) N += DOTS[j & 1];
+    const A = () => new Float32Array(N);
+    const a = { ang: A(), cth: A(), sth: A(), cac: A(), sac: A(), bp: A(), aj: A(), kj: A(), L: A(), ty: A(), pj: A(), wj: A(), ph: A(),
+      u: A(), v: A(), sp: A(), live: new Float32Array(N * 3), bud: new Float32Array(N * 3), wilt: new Float32Array(N * 3),
+      th: A(), rn: A(), rad: A() };
+    const rot = rng.uniform(0, TWO_PI);
+    let q = 0;
+    for (let j = 0; j < 6; j++) {
+      const ty = j & 1;
+      const ang = TWO_PI * j / 6 + rot + rng.normal(0, 0.05);
+      const aj = rng.normal(0, 0.05), kj = rng.normal(0, 0.12), lj = rng.uniform(0.94, 1.06) * (ty ? 0.95 : 1.0);
+      const pj = rng.random(), wj = rng.uniform(-0.5, 0.5), ph = rng.uniform(0, 6.28);
+      const cth = Math.cos(ang), sth = Math.sin(ang);
+      for (let k = 0; k < DOTS[ty]; k++, q++) {
+        const u = areaU(rng), v = sampleV(rng, 0.14), av = Math.abs(v), o = q * 3;
+        const an = ang + v * 0.62 + 0.5 * u;      // posição angular no botão fechado (com leve torção)
+        a.ang[q] = ang; a.cth[q] = cth; a.sth[q] = sth; a.cac[q] = Math.cos(an); a.sac[q] = Math.sin(an);
+        a.bp[q] = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.8)), 0.9);
+        a.aj[q] = aj; a.kj[q] = kj; a.L[q] = lj; a.ty[q] = ty; a.pj[q] = pj; a.wj[q] = wj; a.ph[q] = ph;
+        a.u[q] = u; a.v[q] = v; a.sp[q] = profile(u);
+        // face aberta
+        const throat = u < 0.17 + 0.06 * rng.random();
+        let rad = rng.choice(RAD3, [0.3, 0.45, 0.25]);
+        if (throat) pickInto(rng, THROAT_PAL, rng.random(), 0.6, 0.07, a.live, o);
+        else if (av < 0.07) pickInto(rng, RIBF_PAL, rng.random(), 0.5, 0.05, a.live, o);
+        else pickInto(rng, FACE_PAL, Math.pow(av, 1.7) * 0.95 + 0.14 * (u - 0.35) + rng.normal(0, 0.06), 0.5, 0.07, a.live, o);
+        if (!throat && u > 0.13 && u < 0.62 && av < 0.7 && rng.random() < 0.05) { // pintas escuras
+          pickInto(rng, SPOT_PAL, rng.random(), 0.5, 0.1, a.live, o);
+          rad = rng.choice([1.5, 2.0]);
+        }
+        if (rng.random() < 0.03) pickInto(rng, HI_PAL, rng.random(), 0.5, 0.04, a.live, o);
+        // face externa (botão)
+        pickInto(rng, BUD_PAL, Math.pow(u, 1.25) + rng.normal(0, 0.08), 0.5, 0.07, a.bud, o);
+        pickInto(rng, WILT_PAL, 0.4 * u + 0.6 * rng.random(), 0.7, 0.07, a.wilt, o);
+        a.rn[q] = rng.random();
+        a.rad[q] = rad;
+        a.th[q] = F.th + 0.07 * u + 0.10 * rng.random() + (ty ? 0.015 : 0);
+      }
+    }
+    const head = permute(a, N, rng);
+
+    // estames (6, com anteras) e pistilo (estilete + estigma)
+    const nFil = 55, nAnt = 85, nSty = 90, nSti = 70;
+    const n = 6 * (nFil + nAnt) + nSty + nSti;
+    const B = () => new Float32Array(n);
+    const s = { cth: B(), sth: B(), b0: B(), kp: B(), ell: B(), t: B(), no: B(), lo: B(), rad: B(), th: B(), rn: B(),
+      live: new Float32Array(n * 3), wilt: new Float32Array(n * 3) };
+    const rot2 = rng.uniform(0, TWO_PI);
+    q = 0;
+    for (let k = 0; k < 7; k++) {
+      const isP = k === 6;
+      const az = isP ? rng.uniform(0, TWO_PI) : TWO_PI * k / 6 + 0.26 + rot2 + rng.normal(0, 0.10);
+      const b0 = isP ? 0.10 : rng.uniform(0.16, 0.40);
+      const kp = isP ? 0.55 : rng.uniform(0.75, 1.20);
+      const ell = isP ? 1.02 : rng.uniform(0.78, 0.94);
+      const cth = Math.cos(az), sth = Math.sin(az);
+      const nf = isP ? nSty : nFil, na = isP ? nSti : nAnt;
+      for (let m = 0; m < nf + na; m++, q++) {
+        const o = q * 3;
+        s.cth[q] = cth; s.sth[q] = sth; s.b0[q] = b0; s.kp[q] = kp; s.ell[q] = ell;
+        if (m < nf) { // filamento / estilete
+          s.t[q] = rng.uniform(0.02, isP ? 0.96 : 0.86);
+          s.no[q] = rng.normal(0, 0.003); s.lo[q] = rng.normal(0, 0.003);
+          pickInto(rng, isP ? STYLE_PAL : FIL_PAL, rng.random(), 0.6, 0.05, s.live, o);
+          s.rad[q] = isP ? rng.choice([1.5, 2.0]) : rng.choice([1.0, 1.5], [0.6, 0.4]);
+        } else if (isP) { // estigma
+          s.t[q] = rng.uniform(0.97, 1.04);
+          s.no[q] = rng.normal(0, 0.016); s.lo[q] = rng.normal(0, 0.016);
+          pickInto(rng, STIGMA_PAL, rng.random(), 0.6, 0.05, s.live, o);
+          s.rad[q] = 2.0;
+        } else { // antera
+          s.t[q] = rng.uniform(0.84, 1.0);
+          s.no[q] = rng.normal(0, 0.010); s.lo[q] = rng.normal(0, 0.010);
+          if (rng.random() < 0.22) pickInto(rng, POLLEN_PAL, rng.random(), 0.5, 0.05, s.live, o);
+          else pickInto(rng, ANT_PAL, rng.random(), 0.6, 0.07, s.live, o);
+          s.rad[q] = rng.choice([1.5, 2.0]);
+        }
+        pickInto(rng, STAMEN_WILT, rng.random(), 0.6, 0.07, s.wilt, o);
+        s.rn[q] = rng.random();
+        s.th[q] = F.th + 0.10 + 0.10 * rng.random();
+      }
+    }
+    const st = permute(s, n, rng);
+
+    // pedúnculo
+    const np = F.ped > 0 ? 300 : 0;
+    const pt = new Float32Array(np), plat = new Float32Array(np), plive = new Float32Array(np * 3), pwilt = new Float32Array(np * 3);
+    const prad = new Float32Array(np), pth = new Float32Array(np);
+    for (let i = 0; i < np; i++) {
+      pt[i] = rng.random(); plat[i] = rng.uniform(-1, 1);
+      pickInto(rng, STEM_PAL, pt[i] * 0.6 + rng.random() * 0.4, 0.55, 0.07, plive, i * 3);
+      pickInto(rng, STEM_WILT, rng.random(), 0.8, 0.07, pwilt, i * 3);
+      prad[i] = rng.choice([1.5, 2.0], [0.6, 0.4]);
+      pth[i] = clamp(F.th - 0.18 + 0.10 * rng.random(), 0, 1);
+    }
+    const ped = { n: np, t: pt, lat: plat, live: plive, wilt: pwilt, rad: prad, th: pth };
+
+    // halo suave
+    const nh = 300;
+    const ha = new Float32Array(nh), hr = new Float32Array(nh), hb = new Float32Array(nh), hfl = new Float32Array(nh), hrk = new Float32Array(nh);
+    for (let i = 0; i < nh; i++) {
+      const r = Math.min(Math.abs(rng.normal(0, 0.55)), 1.6);
+      ha[i] = rng.uniform(0, TWO_PI); hr[i] = r; hb[i] = Math.pow(1 - r / 1.6, 1.5) * 0.55; hfl[i] = rng.random(); hrk[i] = rng.random();
+    }
+    // faíscas (pólen que sobe)
+    const ns = 56;
+    const sa = new Float32Array(ns), sr = new Float32Array(ns), sph = new Float32Array(ns), ssp = new Float32Array(ns);
+    const srad = new Float32Array(ns), shue = new Float32Array(ns), srk = new Float32Array(ns);
+    for (let i = 0; i < ns; i++) {
+      sa[i] = rng.uniform(0, TWO_PI); sr[i] = rng.random(); sph[i] = rng.random(); ssp[i] = rng.uniform(0.6, 1.4);
+      srad[i] = rng.choice([1.0, 2.0], [0.7, 0.3]); shue[i] = rng.random(); srk[i] = rng.random();
+    }
+    return { head, st, ped, halo: { n: nh, a: ha, r: hr, b: hb, fl: hfl, rk: hrk },
+      spark: { n: ns, a: sa, rho: sr, ph: sph, sp: ssp, rad: srad, hue: shue, rk: srk } };
+  }
+
+  // pétalas que caem ao murchar
+  buildFall() {
+    const { rng } = this, n = 260;
+    const f = { n, fi: new Uint8Array(n), r0: new Float32Array(n), ox: new Float32Array(n), oy: new Float32Array(n),
+      xl: new Float32Array(n), yl: new Float32Array(n), ph: new Float32Array(n), col: new Float32Array(n * 3), rad: new Float32Array(n) };
+    for (let i = 0; i < n; i++) {
+      f.fi[i] = Math.floor(rng.random() * NF);
+      f.r0[i] = rng.random(); f.ox[i] = rng.normal(0, 1); f.oy[i] = rng.normal(0, 1);
+      f.xl[i] = this.cx + rng.normal(0, 0.12 * this.H);
+      f.yl[i] = this.surface(f.xl[i]) - rng.random() * 0.012 * this.H;
+      f.ph[i] = rng.uniform(0, 6.28);
+      pickInto(rng, WILT_PAL, rng.random(), 0.8, 0.07, f.col, i * 3);
+      f.rad[i] = rng.choice([1.5, 2.0]);
+    }
+    this.fall = f;
+  }
+
+  ctrl(L, wilt, sway) {
+    const cx = this.cx, y0 = this.y0, P = this.P;
+    P[0] = cx; P[1] = y0 + 4.0;
+    P[2] = cx - 0.04 * L * (1 - wilt) + 0.02 * L * wilt; P[3] = y0 - 0.33 * L;
+    P[4] = cx + 0.035 * L * (1 - wilt) + 0.07 * L * wilt + sway * 0.5; P[5] = y0 - L * (0.74 + 0.22 * wilt);
+    P[6] = cx + sway + 0.20 * L * wilt; P[7] = y0 - L * (1 - 0.10 * wilt);
+    return P;
+  }
+
+  add(x, y, r, g, b, rad, z) {
+    const n = this.n;
+    if (n >= CAP) return;
+    this.bx[n] = x; this.by[n] = y; this.bc[n] = pack(r, g, b); this.br[n] = rad; this.bz[n] = z;
+    this.n = n + 1;
+  }
+
+  // ordena por profundidade (estável) e carimba as pinceladas
+  flush(out) {
+    const n = this.n, { W, H, cnt, keys, order, bz, bx, by, bc, br } = this;
+    cnt.fill(0);
+    for (let i = 0; i < n; i++) {
+      let k = ((bz[i] - ZMIN) * 2) | 0;
+      k = k < 0 ? 0 : k >= NB ? NB - 1 : k;
+      keys[i] = k; cnt[k + 1]++;
+    }
+    for (let k = 0; k < NB; k++) cnt[k + 1] += cnt[k];
+    for (let i = 0; i < n; i++) order[cnt[keys[i]]++] = i;
+    for (let j = 0; j < n; j++) { const i = order[j]; splat(out, W, H, bx[i], by[i], bc[i], br[i], 29); }
+  }
+
+  // desenha o quadro do instante t (segundos) em `out` (Uint32Array W*H, RGBA)
+  render(t, out) {
+    const { W, H } = this;
+    const S = state(t);
+    const stem = S[0], size = S[1], bloom = S[2], wilt = S[3], leaf = S[4], glow = S[5], col = S[6];
+    this.n = 0;
+
+    // terra (cinza → marrom, do pé do talo para as bordas)
+    out.fill(0xFF000000);
+    const SO = this.soil;
+    for (let i = 0; i < SO.n; i++) {
+      const m = ramp(col, SO.th[i]);
+      splat(out, W, H, SO.x[i], SO.y[i], m >= 1 ? SO.pc[i] : m <= 0 ? SO.pg[i] : mixPack(SO.pg[i], SO.pc[i], m), SO.rad[i], 29);
+    }
+
+    const L = this.Ls * stem;
+    const sway = 0.012 * H * Math.sin(t * 0.9) * stem * (1 - 0.6 * wilt);
+    const P = this.ctrl(L, wilt, sway);
+    const hx = P[6], hy = P[7];
+
+    // caule
+    if (stem > 0.01) {
+      const s = this.stem, nv = Math.floor(s.n * clamp(stem, 0.08, 1));
+      const wb = 0.0064 * H * (1 - 0.25 * wilt) * clamp(0.4 + stem * 1.2, 0.4, 1);
+      for (let i = 0; i < nv; i++) {
+        const si = s.s[i];
+        bez(P, si);
+        const nn = Math.sqrt(BDX * BDX + BDY * BDY) + 1e-6;
+        const lat = s.lat[i] * wb * (1 - 0.3 * si);
+        const wi = clamp(wilt * (0.75 + 0.5 * si) * (0.7 + 0.5 * s.rn[i]), 0, 1), k = i * 3;
+        tone(s.live[k], s.live[k + 1], s.live[k + 2], ramp(col, s.th[i]));
+        this.add(BX - BDY / nn * lat, BY + BDX / nn * lat,
+          CR + (s.wilt[k] - CR) * wi, CG + (s.wilt[k + 1] - CG) * wi, CB + (s.wilt[k + 2] - CB) * wi, s.rad[i], -3000);
+      }
+    }
+
+    // folhas lanceoladas
+    if (leaf > 0.02 && stem > 0.05) {
+      const s = this.leaf, lf = this.lf;
+      const ax = [], ay = [];
+      for (let j = 0; j < NL; j++) {
+        const p = LEAF_DEFS[j][0];
+        lf[j] = clamp((leaf * 1.3 - 0.5 * p) / 0.8, 0, 1);
+        bez(P, p); ax.push(BX); ay.push(BY);
+      }
+      for (let i = 0; i < s.n; i++) {
+        const j = s.lid[i], l = lf[j];
+        if (l < 0.02 || s.rn[i] > clamp(l * 1.4, 0.15, 1)) continue;
+        const D = LEAF_DEFS[j], m = D[1];
+        const a0 = D[3] + (1 - l) * 0.8 - 0.6 * wilt;
+        const c = D[4] - 0.5 * wilt;
+        const u = s.u[i], v = s.v[i];
+        const LL = 0.19 * H * D[2] * l * (1 - 0.25 * wilt);
+        const am = a0 + c * u * 0.5, al = a0 + c * u, sc = sinc(c * u * 0.5);
+        const lat = v * 0.075 * LL * profile(u);
+        const X = ax[j] + LL * u * m * Math.cos(am) * sc - lat * Math.sin(al);
+        const Yup = LL * u * Math.sin(am) * sc + lat * m * Math.cos(al);
+        const wi = clamp(wilt * (1.25 - 0.55 * D[0] + 0.5 * s.rn[i]) - 0.15, 0, 1), k = i * 3;
+        if (ay[j] - Yup > this.surface(X) - 2) continue; // a parte que passaria da terra fica escondida
+        tone(s.live[k], s.live[k + 1], s.live[k + 2], ramp(col, s.th[i]));
+        this.add(X, ay[j] - Yup,
+          CR + (s.wilt[k] - CR) * wi, CG + (s.wilt[k + 1] - CG) * wi, CB + (s.wilt[k + 2] - CB) * wi, s.rad[i], -2800);
+      }
+    }
+
+    // flores: pedúnculo, tépalas, estames e pistilo
+    const zs = H * 0.4;
+    for (let i = 0; i < NF; i++) {
+      const F = FLOWERS[i], fs = this.fs[i], fd = this.fl[i];
+      fs.show = false;
+      const gk = smoothstep(stem, F.g, F.g + 0.25);
+      const sz = size * F.f * gk;
+      if (stem < 0.01 || sz < 0.04) continue;
+      const wf = clamp(wilt * 1.4 - 0.1 * i, 0, 1);
+      const b = F.bmax * smoothstep(bloom, F.lo, F.hi) * (1 - 0.5 * wf);
+      const bsm = b * b * (3 - 2 * b);
+      const mF = ramp(col, F.th + 0.05);
+
+      // fixação no caule + pedúnculo
+      let bx, by;
+      if (F.ped > 0) {
+        bez(P, F.s);
+        const sx = BX, sy = BY;
+        const pl = F.ped * H * gk, an = F.ang - 0.75 * wf;
+        bx = sx + F.side * pl * Math.cos(an); by = sy - pl * Math.sin(an);
+        if (pl > 3) {
+          const qx = sx + F.side * pl * 0.85, qy = sy - pl * 0.06;
+          const pd = fd.ped, nv = Math.floor(pd.n * clamp(gk * 1.2, 0.1, 1));
+          for (let q = 0; q < nv; q++) {
+            const tt = pd.t[q], uu = 1 - tt;
+            const X = uu * uu * sx + 2 * uu * tt * qx + tt * tt * bx, Y = uu * uu * sy + 2 * uu * tt * qy + tt * tt * by;
+            let dx = 2 * uu * (qx - sx) + 2 * tt * (bx - qx), dy = 2 * uu * (qy - sy) + 2 * tt * (by - qy);
+            const nn = Math.sqrt(dx * dx + dy * dy) + 1e-6;
+            const lat = pd.lat[q] * 0.0045 * H * (1 - 0.3 * tt), k = q * 3;
+            const wi = clamp(wf * (0.8 + 0.5 * tt), 0, 1);
+            tone(pd.live[k], pd.live[k + 1], pd.live[k + 2], ramp(col, pd.th[q]));
+            this.add(X - dy / nn * lat, Y + dx / nn * lat,
+              CR + (pd.wilt[k] - CR) * wi, CG + (pd.wilt[k + 1] - CG) * wi, CB + (pd.wilt[k + 2] - CB) * wi, pd.rad[q], -2900);
+          }
+        }
+      } else { bx = hx; by = hy; }
+
+      const phi = F.phi * (1 - wf) + F.side * 2.45 * wf + 0.03 * Math.sin(t * 0.9 + i * 1.7) * (1 - wf);
+      const tau = 0.18 + 0.62 * b - 0.45 * wf;
+      const cphi = Math.cos(phi), sphi = Math.sin(phi), ct = Math.cos(tau), st = Math.sin(tau);
+      const Ls_ = this.Lf * sz, zo = F.zo * zs;
+
+      // tépalas
+      const h = fd.head, vis = clamp(size * size * 1.15, 0.2, 1.0), nv = Math.floor(h.n * vis);
+      const cbl = smoothstep(b, 0.2, 0.65);
+      for (let q = 0; q < nv; q++) {
+        const u = h.u[q], v = h.v[q], ty = h.ty[q], pj = h.pj[q];
+        // forma aberta: curva de curvatura constante, pontas recurvadas
+        const A0 = ((ty ? A_IN : A_OUT) + h.aj[q]) * (1 - 0.35 * wf) + wf * h.wj[q] * 0.3;
+        const K = (ty ? K_IN : K_OUT) + h.kj[q] + wf * (0.5 + 0.6 * pj);
+        const Lp = Ls_ * h.L[q] * (1 - 0.30 * wf * pj);
+        const hk = K * u * 0.5, am = A0 + hk, sc = sinc(hk);
+        const lat = v * (ty ? W_IN : W_OUT) * Lp * h.sp[q];
+        const rro = Lp * u * Math.sin(am) * sc + 0.03 * Ls_ - 0.6 * lat * lat / (Lp + 1.0);
+        const hho = Lp * u * Math.cos(am) * sc + (ty ? 0.022 * Lp * Math.sin(u * 12 + h.ph[q]) * v * v : 0);
+        const xo = h.cth[q] * rro - h.sth[q] * lat, zoo = h.sth[q] * rro + h.cth[q] * lat;
+        // forma fechada: botão em fuso
+        const rho = Ls_ * (0.03 * (1 - u) + 0.15 * h.bp[q]) * (ty ? 0.93 : 1.0);
+        const xc = rho * h.cac[q], zc = rho * h.sac[q], yc = Ls_ * 0.96 * h.L[q] * u;
+        const xl = xc + (xo - xc) * bsm, zl = zc + (zoo - zc) * bsm, yl = yc + (hho - yc) * bsm;
+        const yp = yl * ct - zl * st, zp = yl * st + zl * ct;
+        const X = bx + xl * cphi + yp * sphi, Y = by - (-xl * sphi + yp * cphi);
+        const shade = clamp(0.72 + 0.28 * clamp(zp / Ls_ * 0.5 + 0.5, 0, 1) + 0.12 * (yl / Ls_), 0.5, 1.2);
+        const k = q * 3;
+        const r0 = h.bud[k] + (h.live[k] - h.bud[k]) * cbl;
+        const g0 = h.bud[k + 1] + (h.live[k + 1] - h.bud[k + 1]) * cbl;
+        const b0 = h.bud[k + 2] + (h.live[k + 2] - h.bud[k + 2]) * cbl;
+        tone(r0, g0, b0, ramp(col, h.th[q]));
+        const wi = clamp(wf * (1.0 + 0.7 * u + 0.4 * h.rn[q]) - 0.2, 0, 1);
+        this.add(X, Y, (CR + (h.wilt[k] - CR) * wi) * shade, (CG + (h.wilt[k + 1] - CG) * wi) * shade,
+          (CB + (h.wilt[k + 2] - CB) * wi) * shade, h.rad[q], zp + zo);
+      }
+
+      // estames e pistilo
+      const ss = smoothstep(b, 0.30, 0.85);
+      if (ss > 0.02) {
+        const s = fd.st, nv2 = Math.floor(s.n * clamp(size * size, 0.25, 1));
+        for (let q = 0; q < nv2; q++) {
+          const tt = s.t[q], ell = Ls_ * ss * s.ell[q];
+          const b0 = s.b0[q] + wf * 0.35, kp = s.kp[q];
+          const hk = kp * tt * 0.5, bm = b0 + hk, scc = sinc(hk), bt = b0 + kp * tt;
+          const rr = ell * tt * Math.sin(bm) * scc + 0.02 * Ls_ + s.no[q] * Ls_ * Math.cos(bt);
+          const hh = 0.05 * Ls_ + ell * tt * Math.cos(bm) * scc - s.no[q] * Ls_ * Math.sin(bt);
+          const lat = s.lo[q] * Ls_;
+          const xl = s.cth[q] * rr - s.sth[q] * lat, zl = s.sth[q] * rr + s.cth[q] * lat;
+          const yp = hh * ct - zl * st, zp = hh * st + zl * ct;
+          const X = bx + xl * cphi + yp * sphi, Y = by - (-xl * sphi + yp * cphi), k = q * 3;
+          tone(s.live[k], s.live[k + 1], s.live[k + 2], ramp(col, s.th[q]));
+          this.add(X, Y, CR + (s.wilt[k] - CR) * wf, CG + (s.wilt[k + 1] - CG) * wf, CB + (s.wilt[k + 2] - CB) * wf,
+            s.rad[q], zp + zo + 3.0);
+        }
+      }
+
+      fs.show = true; fs.bx = bx; fs.by = by; fs.ls = Ls_; fs.wf = wf; fs.mF = mF;
+      fs.cx = bx + Math.sin(phi) * 0.40 * Ls_; fs.cy = by - Math.cos(phi) * 0.40 * Ls_;
+      fs.gi = glow * smoothstep(b, 0.10, 0.50) * (1 - wf);
+    }
+
+    // brilho: halo suave e pólen subindo de cada flor aberta
+    if (glow > 0.02) {
+      for (let i = 0; i < NF; i++) {
+        const fs = this.fs[i];
+        if (!fs.show || fs.gi < 0.02) continue;
+        const Hh = this.fl[i].halo;
+        for (let q = 0; q < Hh.n; q++) {
+          if (Hh.rk[q] > fs.gi) continue;
+          const rh = Hh.r[q] * fs.ls * 1.1;
+          const br = Hh.b[q] * fs.gi * (0.85 + 0.3 * Math.sin(t * 1.3 + Hh.fl[q] * 6.28));
+          tone(255 * br, 118 * br, 176 * br, fs.mF);
+          this.add(fs.cx + Math.cos(Hh.a[q]) * rh, fs.cy + Math.sin(Hh.a[q]) * rh, CR, CG, CB, 1, -4000);
+        }
+        const Sp = this.fl[i].spark;
+        for (let q = 0; q < Sp.n; q++) {
+          if (Sp.rk[q] > fs.gi) continue;
+          const life = (t * 0.10 * Sp.sp[q] + Sp.ph[q]) % 1.0;
+          const rho = (0.25 + 1.15 * Sp.rho[q]) * fs.ls * (0.6 + 0.6 * life);
+          const bs = Math.pow(Math.sin(Math.PI * life), 0.8) * fs.gi;
+          const warm = Sp.hue[q] < 0.5;
+          tone(255 * bs, (warm ? 214 : 190) * bs, (warm ? 120 : 235) * bs, fs.mF);
+          this.add(fs.cx + Math.cos(Sp.a[q]) * rho, fs.cy + Math.sin(Sp.a[q]) * rho - life * 0.25 * fs.ls,
+            CR, CG, CB, Sp.rad[q], 4000);
+        }
+      }
+    }
+
+    // pétalas caindo ao murchar
+    if (wilt > 0.02) {
+      const Fa = this.fall;
+      for (let i = 0; i < Fa.n; i++) {
+        const fs = this.fs[Fa.fi[i]];
+        if (!fs.show) continue;
+        const f = clamp((fs.wf * 1.05 - Fa.r0[i] * 0.7) / 0.35, 0, 1);
+        if (f <= 0) continue;
+        const sx = fs.bx + Fa.ox[i] * 0.18 * fs.ls, sy = fs.by + Fa.oy[i] * 0.18 * fs.ls + 0.25 * fs.ls;
+        const x = sx + (Fa.xl[i] - sx) * f + Math.sin(f * 6.28 + Fa.ph[i]) * 0.03 * H * (1 - f);
+        const y = sy + (Fa.yl[i] - sy) * f * f;
+        this.add(x, y, Fa.col[i * 3], Fa.col[i * 3 + 1], Fa.col[i * 3 + 2], Fa.rad[i], 500);
+      }
+    }
+
+    this.flush(out);
+
+    // terra se soltando
+    const C = this.cr;
+    for (let i = 0; i < C.n; i++) {
+      const e = clamp((t - C.delay[i]) / 3.0, 0, 1);
+      splat(out, W, H, C.x[i], C.y[i] - C.amp[i] * Math.sin(Math.PI * e), mixPack(C.pg[i], C.pc[i], ramp(col, C.th[i])), C.rad[i], 29);
+    }
+  }
+}
+
+// ==== UI ====
+(function () {
+  const $ = id => document.getElementById(id);
+  const cv = $("cv"), ctx = cv.getContext("2d", { alpha: false });
+  const seek = $("seek"), timeOut = $("time"), loopBox = $("loop");
+  const reduced = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  seek.max = String(T_END);
+  loopBox.checked = LOOP_DEFAULT;
+
+  let plant = null, img = null, buf32 = null, size = 0;
+  let clock = reduced ? 33 * TIME_SCALE : 0;   // quem prefere menos movimento começa parado, em plena flor e já colorido
+  let playing = !reduced, last = performance.now(), dragging = false, dirty = true;
+
+  const curT = () => clock / TIME_SCALE;
+  const fmt = v => v.toFixed(1).replace(".", ",") + " s";
+
+  function setPlaying(p) {
+    playing = p;
+    $("icoPause").hidden = !p;
+    $("icoPlay").hidden = p;
+    $("play").setAttribute("aria-label", p ? "Pausar" : "Continuar");
+    last = performance.now();
+  }
+  function seekTo(t) { clock = clamp(t, 0, T_END + LOOP_PAUSE) * TIME_SCALE; dirty = true; }
+
+  function fit() {
+    const st = $("stage");
+    const css = Math.max(160, Math.floor(Math.min(st.clientWidth, st.clientHeight)));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const want = Math.max(480, Math.min(1000, Math.round(css * dpr / 8) * 8));
+    cv.style.width = cv.style.height = css + "px";
+    if (!plant || Math.abs(want - size) / size > 0.08) {
+      size = want;
+      cv.width = cv.height = size;
+      plant = new Plant(size, size, SEED);
+      img = ctx.createImageData(size, size);
+      buf32 = new Uint32Array(img.data.buffer);
+    }
+    dirty = true;
+  }
+
+  function draw() {
+    const t = curT();
+    plant.render(t, buf32);
+    ctx.putImageData(img, 0, 0);
+    const tt = Math.min(t, T_END);
+    if (!dragging) seek.value = String(tt);
+    timeOut.textContent = fmt(tt);
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.25, (now - last) / 1000);
+    last = now;
+    if (playing && !dragging) {
+      clock += dt;
+      if (loopBox.checked && curT() > T_END + LOOP_PAUSE) clock = 0;
+      dirty = true;
+    }
+    if (dirty) { dirty = false; draw(); }
+    requestAnimationFrame(frame);
+  }
+
+  function saveFrame() {
+    draw();
+    cv.toBlob(b => {
+      if (!b) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(b);
+      a.download = "lirios_frame.png";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }, "image/png");
+  }
+
+  $("play").addEventListener("click", () => setPlaying(!playing));
+  $("restart").addEventListener("click", () => { seekTo(0); setPlaying(true); });
+  $("save").addEventListener("click", saveFrame);
+  cv.addEventListener("click", () => setPlaying(!playing));
+  loopBox.addEventListener("change", () => { if (loopBox.checked && curT() > T_END + LOOP_PAUSE) seekTo(0); });
+
+  seek.addEventListener("pointerdown", () => { dragging = true; });
+  const endDrag = () => { if (dragging) { dragging = false; last = performance.now(); } };
+  seek.addEventListener("pointerup", endDrag);
+  seek.addEventListener("pointercancel", endDrag);
+  seek.addEventListener("input", () => { seekTo(parseFloat(seek.value)); });
+
+  document.addEventListener("keydown", e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = e.target && e.target.tagName;
+    const k = e.key.toLowerCase();
+    if (k === " " && tag !== "BUTTON" && tag !== "INPUT") { e.preventDefault(); setPlaying(!playing); }
+    else if (k === "r") { seekTo(0); setPlaying(true); }
+    else if (k === "s") saveFrame();
+    else if (k === "l") { loopBox.checked = !loopBox.checked; }
+    else if ((k === "arrowleft" || k === "arrowright") && e.target !== seek) { seekTo(curT() + (k === "arrowright" ? 2 : -2)); }
+  });
+
+  let rt = 0;
+  window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(fit, 120); });
+
+  setPlaying(playing);
+  fit();
+  requestAnimationFrame(t0 => { last = t0; frame(t0); });
+})();
+</script>
+</body>
+</html>
